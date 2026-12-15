@@ -1,0 +1,1145 @@
+Butterscotch - port completo para PS4 (OpenOrbis) - v2, com shaders pré-compilados
+==================================================================================
+Este arquivo junta tudo num patch só: código do PS4, CMake, toolchain,
+script de build e o guia (tools/ps4/LEIA-ME-PS4.md).
+Base: ButterscotchRunner/Butterscotch, commit 9aa62ca (09/12/2026).
+
+Como aplicar (na raiz do Butterscotch original, SEM o patch anterior aplicado):
+    patch -p1 < butterscotch-ps4-completo_v2.patch
+    chmod +x tools/ps4/build_ps4.sh
+    export OO_PS4_TOOLCHAIN=/caminho/OpenOrbis/PS4Toolchain
+    ./tools/ps4/build_ps4.sh /caminho/data.win
+
+Novidade desta versão (v2): shaders pré-compilados
+  - O jogo carrega cada shader já compilado (.psb) com glShaderBinary, a partir de
+    /data/butterscotch/shaderbin ou /app0/shaderbin (tools/ps4/shaderbin/ no pkg).
+  - Com os .psb presentes, o libSceShaccVSH.sprx não é mais necessário no console.
+  - Os .psb são gerados uma única vez, rodando o jogo em um console que tenha o
+    libSceShaccVSH.sprx: cada shader compilado é salvo em /data/butterscotch/shaderbin.
+  - Se faltar um .psb e não houver compilador, /data/butterscotch/shader-error.txt
+    diz qual arquivo falta.
+  - Arquivos: src/ps4/shader_bin.c/.h (novos), src/gl/gl_renderer.c, src/ps4/main.c,
+    tools/ps4/build_ps4.sh, tools/ps4/LEIA-ME-PS4.md. Passo a passo no LEIA-ME.
+
+Correções que já vinham da versão anterior:
+  1. Toolchain cmake/ps4.cmake incluído e usado por padrão (antes era preciso ter um).
+  2. Sem -lm, -ldl e -lpthread no PS4 (não existem no OpenOrbis e quebravam o link).
+  3. Lista de libs Sce* revisada (sai SceFreeType, entra ScePosix).
+  4. Só pede contexto OpenGL ES 2.0, o único que o Piglet aceita.
+  5. eboot.bin assinado com as permissões do exemplo Piglet do OpenOrbis.
+  6. Heap grande para o data.win e splash do sistema escondida.
+  7. Erro claro no log quando falta o data.win.
+  8. Controles: lê gamecontrollerdb.txt, abre controles já conectados e não duplica.
+  9. Script: ícone provisório automático, checa as ferramentas, SYSTEM_VER e módulos extras.
+
+diff -ruN orig/CMakeLists.txt Butterscotch-main/CMakeLists.txt
+--- orig/CMakeLists.txt	2026-12-15 17:50:47.906121908 +0000
++++ Butterscotch-main/CMakeLists.txt	2026-12-15 17:50:48.557121931 +0000
+@@ -25,6 +25,23 @@
+ 
+     set(BACKEND "sdl2")
+ 
++elseif(PLATFORM STREQUAL "ps4")
++    # PS4 homebrew via OpenOrbis. Usa cmake/ps4.cmake, a menos que PS4_TOOLCHAIN_FILE
++    # ou -DCMAKE_TOOLCHAIN_FILE=... apontem para outro toolchain.
++    if(NOT DEFINED CMAKE_TOOLCHAIN_FILE)
++        if(DEFINED ENV{PS4_TOOLCHAIN_FILE} AND NOT "$ENV{PS4_TOOLCHAIN_FILE}" STREQUAL "")
++            set(CMAKE_TOOLCHAIN_FILE "$ENV{PS4_TOOLCHAIN_FILE}" CACHE PATH "toolchain file")
++        else()
++            set(CMAKE_TOOLCHAIN_FILE "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ps4.cmake" CACHE PATH "toolchain file")
++        endif()
++    endif()
++    if(NOT DEFINED ENV{OO_PS4_TOOLCHAIN})
++        message(FATAL_ERROR "PS4: defina OO_PS4_TOOLCHAIN apontando para a pasta do OpenOrbis!")
++    endif()
++
++    set(BACKEND "sdl2")
++    set(VIDEO_BACKEND "none" CACHE STRING "Video playback backend (ffmpeg or none)")
++
+ elseif(PLATFORM STREQUAL "webos")
+     set(BACKEND "sdl2")
+ endif()
+@@ -101,7 +118,7 @@
+ 
+ # Audio backend defaults
+ if(AUDIO_BACKEND STREQUAL "")
+-    if(PLATFORM STREQUAL "ps3" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch")
++    if(PLATFORM STREQUAL "ps3" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "ps4")
+         set(AUDIO_BACKEND "openal")
+     elseif(PLATFORM STREQUAL "ps2")
+         set(AUDIO_BACKEND "ps2")
+@@ -133,7 +150,7 @@
+ option(ENABLE_WAD16 "Enable support for WAD Version 15/16" ON)
+ option(ENABLE_WAD17 "Enable support for WAD Version 17" ON)
+ option(ENABLE_LEGACY_GL "Enable the legacy OpenGL renderer" ON)
+-if(PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web")
++if(PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web" OR PLATFORM STREQUAL "ps4")
+     set(ENABLE_LEGACY_GL OFF CACHE BOOL "Enable the legacy OpenGL renderer" FORCE)
+ endif()
+ option(ENABLE_MODERN_GL "Enable the modern OpenGL renderer" ON)
+@@ -306,6 +323,12 @@
+         set(AUDIO_LIBRARIES "-framework OpenAL")
+     elseif(PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch")
+         set(AUDIO_LIBRARIES openal pthread)
++    elseif(PLATFORM STREQUAL "ps4")
++        # mojoal: OpenAL implementado em cima do áudio do SDL2 (o target é criado mais abaixo)
++        target_include_directories(butterscotch SYSTEM PUBLIC vendor/mojoal)
++        add_compile_definitions(AL_LIBTYPE_STATIC)
++        # pthread vem da libkernel no PS4, não existe libpthread separada
++        set(AUDIO_LIBRARIES mojoal)
+     elseif(NOT PLATFORM STREQUAL "ps3")
+         find_package(OpenAL REQUIRED)
+         target_include_directories(butterscotch PUBLIC "${OPENAL_INCLUDE_DIR}")
+@@ -414,7 +437,7 @@
+     add_compile_definitions(ENABLE_VM_EXCEPTIONS_LOGS)
+ endif()
+ 
+-if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web")
++if(PLATFORM STREQUAL "cli" OR PLATFORM STREQUAL "vita" OR PLATFORM STREQUAL "switch" OR PLATFORM STREQUAL "webos" OR PLATFORM STREQUAL "web" OR PLATFORM STREQUAL "ps4")
+     if(PLATFORM STREQUAL "webos")
+         set(VM_GML_PROFILER_DEFAULT OFF)
+         set(VM_TRACING_DEFAULT OFF)
+@@ -441,6 +464,16 @@
+         set(VM_OPCODE_PROFILER_DEFAULT OFF)
+         set(VM_STUB_LOGS_DEFAULT OFF)
+         set(ENABLE_FILE_PICKER OFF)
++    elseif(PLATFORM STREQUAL "ps4")
++        add_compile_definitions(PLATFORM_PS4)
++        # Piglet (GPU do PS4 no homebrew) só fala OpenGL ES: não tenta contextos de GL desktop
++        add_compile_definitions(DISABLE_DESKTOP_GL)
++
++        set(VM_GML_PROFILER_DEFAULT OFF)
++        set(VM_TRACING_DEFAULT OFF)
++        set(VM_OPCODE_PROFILER_DEFAULT OFF)
++        set(VM_STUB_LOGS_DEFAULT OFF)
++        set(ENABLE_FILE_PICKER OFF)
+     elseif(PLATFORM STREQUAL "web")
+         add_compile_definitions(PLATFORM_WEB)
+         target_sources(butterscotch PRIVATE src/cli/args.c)
+@@ -452,7 +485,9 @@
+         set(ENABLE_FILE_PICKER ON)
+     endif()
+     # Matches the GitHub Actions container flags (FORTIFY requires building with optimizations enabled!)
+-    target_compile_options(butterscotch PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>")
++    if(NOT PLATFORM STREQUAL "ps4")
++        target_compile_options(butterscotch PRIVATE "$<$<CONFIG:Release,RelWithDebInfo>:-U_FORTIFY_SOURCE;-D_FORTIFY_SOURCE=2>")
++    endif()
+ 
+     if(NOT ENABLE_LEGACY_GL AND NOT ENABLE_MODERN_GL AND NOT ENABLE_NOOP_RENDERER)
+         message(FATAL_ERROR "You must enable at least one renderer!")
+@@ -523,12 +558,12 @@
+         target_compile_options(glad PRIVATE -Wno-unused-but-set-variable)
+         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} glad)
+     endif()
+-    if(NOT MSVC)
++    if(NOT MSVC AND NOT PLATFORM STREQUAL "ps4") # no PS4 a libm está dentro da libc do OpenOrbis
+         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} m)
+     endif()
+     if(WIN32)
+         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} opengl32 gdi32 winmm)
+-    elseif(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch")
++    elseif(NOT PLATFORM STREQUAL "vita" AND NOT PLATFORM STREQUAL "switch" AND NOT PLATFORM STREQUAL "ps4")
+         set(PLATFORM_LIBRARIES ${PLATFORM_LIBRARIES} ${CMAKE_DL_LIBS})
+     endif()
+ 
+@@ -571,8 +606,31 @@
+     elseif(BACKEND STREQUAL "sdl2")
+         add_compile_definitions(USE_SDL2)
+ 
+-        find_package(PkgConfig REQUIRED)
+-        pkg_check_modules(SDL2 REQUIRED sdl2)
++        if(PLATFORM STREQUAL "ps4")
++            # Tenta pkg-config (ex.: PacBrew); se não tiver, usa o SDL2 instalado dentro do OpenOrbis
++            find_package(PkgConfig QUIET)
++            if(PKG_CONFIG_FOUND)
++                pkg_check_modules(SDL2 QUIET sdl2)
++            endif()
++            if(NOT SDL2_FOUND)
++                # PS4_SDL2_ROOT: pasta com include/SDL2 e lib/libSDL2.a (padrão: dentro do OpenOrbis)
++                if(DEFINED ENV{PS4_SDL2_ROOT} AND NOT "$ENV{PS4_SDL2_ROOT}" STREQUAL "")
++                    set(_ps4_sdl2_default "$ENV{PS4_SDL2_ROOT}")
++                else()
++                    set(_ps4_sdl2_default "$ENV{OO_PS4_TOOLCHAIN}")
++                endif()
++                set(PS4_SDL2_ROOT "${_ps4_sdl2_default}" CACHE PATH "Pasta com o SDL2 do PS4 (include/ e lib/)")
++                if(NOT EXISTS "${PS4_SDL2_ROOT}/include/SDL2/SDL.h")
++                    message(FATAL_ERROR "PS4: SDL2 não encontrado em ${PS4_SDL2_ROOT}/include/SDL2. Instale o SDL2 do PS4 ou defina PS4_SDL2_ROOT.")
++                endif()
++                set(SDL2_INCLUDE_DIRS "${PS4_SDL2_ROOT}/include" "${PS4_SDL2_ROOT}/include/SDL2")
++                set(SDL2_LIBRARY_DIRS "${PS4_SDL2_ROOT}/lib")
++                set(SDL2_LIBRARIES SDL2)
++            endif()
++        else()
++            find_package(PkgConfig REQUIRED)
++            pkg_check_modules(SDL2 REQUIRED sdl2)
++        endif()
+         target_include_directories(butterscotch PRIVATE ${SDL2_INCLUDE_DIRS})
+         target_link_directories(butterscotch PRIVATE ${SDL2_LIBRARY_DIRS})
+         set(BACKEND_LIBRARIES ${SDL2_LIBRARIES})
+@@ -606,6 +664,29 @@
+             taihen_stub
+             SceShaccCg_stub
+         )
++    elseif (PLATFORM STREQUAL "ps4")
++        # mojoal precisa dos headers do SDL2 e tem que linkar ANTES do SDL2 (ordem estática)
++        add_library(mojoal STATIC vendor/mojoal/mojoal.c)
++        target_include_directories(mojoal SYSTEM PUBLIC vendor/mojoal)
++        target_include_directories(mojoal PRIVATE ${SDL2_INCLUDE_DIRS})
++        target_compile_definitions(mojoal PRIVATE AL_LIBTYPE_STATIC)
++        target_compile_options(mojoal PRIVATE -w)
++
++        # Bibliotecas de sistema que o SDL2 do OpenOrbis usa (ajuste se o seu port do SDL2 pedir outras)
++        set(PS4_SYSTEM_LIBS
++            ScePigletv2VSH SceVideoOut SceAudioOut ScePad SceUserService
++            SceSystemService SceSysmodule SceIme
++            c kernel SceLibcInternal ScePosix
++            CACHE STRING "Bibliotecas de sistema do PS4")
++
++        # Ordem estática: mojoal (usa SDL) -> glad/bzip2/etc -> SDL2 -> libs do sistema
++        set(BUTTERSCOTCH_CONSOLE_LIBS
++            ${AUDIO_LIBRARIES}
++            ${PLATFORM_LIBRARIES}
++            ${BACKEND_LIBRARIES}
++            ${PS4_SYSTEM_LIBS}
++        )
++        # (o lld resolve dependências circulares entre .a sozinho, sem --start-group)
+     elseif (PLATFORM STREQUAL "switch")
+         set(BUTTERSCOTCH_CONSOLE_LIBS
+             ${BACKEND_LIBRARIES}
+diff -ruN orig/cmake/ps4.cmake Butterscotch-main/cmake/ps4.cmake
+--- orig/cmake/ps4.cmake	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/cmake/ps4.cmake	2026-12-15 17:50:48.557121931 +0000
+@@ -0,0 +1,39 @@
++# Toolchain CMake para PS4 homebrew com o OpenOrbis PS4 Toolchain.
++# Reproduz as flags dos Makefiles de exemplo do OpenOrbis (clang + lld + crt1.o + link.x).
++# Uso: cmake -DPLATFORM=ps4 -DCMAKE_TOOLCHAIN_FILE=cmake/ps4.cmake ...   (o CMakeLists já usa este por padrão)
++
++if(NOT DEFINED ENV{OO_PS4_TOOLCHAIN})
++    message(FATAL_ERROR "PS4: defina OO_PS4_TOOLCHAIN apontando para a pasta do OpenOrbis!")
++endif()
++file(TO_CMAKE_PATH "$ENV{OO_PS4_TOOLCHAIN}" OO_PS4_TOOLCHAIN)
++
++set(CMAKE_SYSTEM_NAME FreeBSD)
++set(CMAKE_SYSTEM_VERSION 12)
++set(CMAKE_SYSTEM_PROCESSOR x86_64)
++set(PS4 TRUE)
++
++set(PS4_TARGET x86_64-pc-freebsd12-elf)
++find_program(PS4_CLANG NAMES clang clang-18 clang-17 clang-16 clang-15 clang-14 clang-13 clang-12 REQUIRED)
++find_program(PS4_LLD NAMES ld.lld lld REQUIRED)
++set(CMAKE_C_COMPILER "${PS4_CLANG}")
++set(CMAKE_C_COMPILER_TARGET ${PS4_TARGET})
++set(CMAKE_ASM_COMPILER "${PS4_CLANG}")
++set(CMAKE_ASM_COMPILER_TARGET ${PS4_TARGET})
++
++set(CMAKE_SYSROOT "${OO_PS4_TOOLCHAIN}")
++set(CMAKE_FIND_ROOT_PATH "${OO_PS4_TOOLCHAIN}")
++set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
++set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
++set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
++set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
++
++# Os testes do CMake não conseguem linkar um ELF de PS4 sozinhos.
++set(CMAKE_TRY_COMPILE_TARGET_TYPE STATIC_LIBRARY)
++
++set(CMAKE_C_FLAGS_INIT "-fPIC -funwind-tables -D__PS4__ -D__ORBIS__ -isystem ${OO_PS4_TOOLCHAIN}/include")
++set(CMAKE_EXE_LINKER_FLAGS_INIT
++    "-fuse-ld=lld -nostdlib -nostartfiles -L${OO_PS4_TOOLCHAIN}/lib -Wl,-m,elf_x86_64 -Wl,-pie -Wl,--script,${OO_PS4_TOOLCHAIN}/link.x -Wl,--eh-frame-hdr")
++
++# crt1.o tem o _start do OpenOrbis; libc/kernel vêm no fim da linha de link.
++set(CMAKE_C_STANDARD_LIBRARIES "${OO_PS4_TOOLCHAIN}/lib/crt1.o -lc -lkernel")
++set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+diff -ruN orig/src/backends/sdl2.c Butterscotch-main/src/backends/sdl2.c
+--- orig/src/backends/sdl2.c	2026-12-15 17:50:47.955121909 +0000
++++ Butterscotch-main/src/backends/sdl2.c	2026-12-15 17:50:48.573121931 +0000
+@@ -162,6 +162,10 @@
+     u32 operationMode = appletGetOperationMode();
+     width = (operationMode == AppletOperationMode_Console) ? 1920 : 1280;
+     height = (operationMode == AppletOperationMode_Console) ? 1080 : 720;
++#elif defined(PLATFORM_PS4)
++    // A saída de vídeo do PS4 é fixa em 1080p; o jogo é escalado dentro dela.
++    width = 1920;
++    height = 1080;
+ #endif
+ 
+     float scale = platformGetWindowScale();
+@@ -208,8 +212,13 @@
+         flags |= SDL_WINDOW_OPENGL;
+     if (headless)
+         flags |= SDL_WINDOW_HIDDEN;
++#ifdef PLATFORM_PS4
++    else
++        flags |= SDL_WINDOW_FULLSCREEN;
++#else
+     else
+         flags |= SDL_WINDOW_RESIZABLE;
++#endif
+ #if SDL_VERSION_ATLEAST(2, 0, 1)
+     flags |= SDL_WINDOW_ALLOW_HIGHDPI;
+ #endif
+@@ -242,19 +251,64 @@
+         return false;
+     }
+     if (gfx != SOFTWARE) {
+-#ifndef PLATFORM_VITA
++#if defined(PLATFORM_PS4)
++        SDL_GL_SetSwapInterval(1); // vsync no PS4 evita tearing
++#elif !defined(PLATFORM_VITA)
+         SDL_GL_SetSwapInterval(0); // disable vsync
+ #endif
+     } else {
+         scr = SDL_GetWindowSurface(window);
+     }
+ 
++#ifdef PLATFORM_PS4
++    (void)fullscreen; // no PS4 é sempre tela cheia
++    platformSetWindowFullscreen(true);
++#else
+     platformSetWindowFullscreen(fullscreen);
++#endif
+ 
+     // If we don't do this, the window will be larger than it should be on HiDPI displays.
+     platformSetWindowSize(reqW, reqH);
+ 
+-#if !defined(PLATFORM_VITA) && !defined(PLATFORM_SWITCH)
++#if defined(PLATFORM_PS4)
++    // O SDL2 do PS4 já reconhece o DualShock 4. Um gamecontrollerdb.txt opcional
++    // (em /data/butterscotch, editável por FTP, ou dentro do pkg) corrige mapeamentos errados.
++    {
++        const char* ps4DbPaths[] = { "/data/butterscotch/gamecontrollerdb.txt", "/app0/gamecontrollerdb.txt" };
++        for (size_t i = 0; i < sizeof(ps4DbPaths) / sizeof(ps4DbPaths[0]); i++) {
++            int added = SDL_GameControllerAddMappingsFromFile(ps4DbPaths[i]);
++            if (added >= 0) {
++                logInfo("Gamepad: %d mapeamentos carregados de %s\n", added, ps4DbPaths[i]);
++                break;
++            }
++        }
++        // Abre controles que já estavam conectados antes do SDL_Init (no PS4 o evento pode não vir)
++        for (int j = 0; j < SDL_NumJoysticks(); j++) {
++            char guidStr[64];
++            SDL_JoystickGetGUIDString(SDL_JoystickGetDeviceGUID(j), guidStr, sizeof(guidStr));
++            if (!SDL_IsGameController(j)) {
++                logWarn("Gamepad: joystick %d (\"%s\", GUID %s) sem mapeamento; adicione uma linha em /data/butterscotch/gamecontrollerdb.txt\n",
++                        j, SDL_JoystickNameForIndex(j), guidStr);
++                continue;
++            }
++            bool alreadyOpen = false;
++            for (int k = 0; k < MAX_GAMEPADS; k++) {
++                if (openControllers[k] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(openControllers[k])) == SDL_JoystickGetDeviceInstanceID(j)) {
++                    alreadyOpen = true;
++                    break;
++                }
++            }
++            if (alreadyOpen) continue;
++            for (int k = 0; k < MAX_GAMEPADS; k++) {
++                if (openControllers[k] == NULL) {
++                    openControllers[k] = SDL_GameControllerOpen(j);
++                    logInfo("Gamepad: controle %d aberto (\"%s\", GUID %s)\n", j, SDL_JoystickNameForIndex(j), guidStr);
++                    break;
++                }
++            }
++        }
++    }
++#elif !defined(PLATFORM_VITA) && !defined(PLATFORM_SWITCH)
+     // init gamepad mappings
+     const char* dbPath = "gamecontrollerdb.txt";
+     if (SDL_GameControllerAddMappingsFromFile(dbPath) >= 0) {
+@@ -538,6 +592,16 @@
+                 break;
+             case SDL_CONTROLLERDEVICEADDED: {
+                 int device_index = e.cdevice.which;
++                // Evita abrir o mesmo controle duas vezes (ele pode já ter sido aberto no platformInit)
++                bool alreadyOpen = false;
++                SDL_JoystickID addedId = SDL_JoystickGetDeviceInstanceID(device_index);
++                for (int i = 0; i < MAX_GAMEPADS; i++) {
++                    if (openControllers[i] && SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(openControllers[i])) == addedId) {
++                        alreadyOpen = true;
++                        break;
++                    }
++                }
++                if (alreadyOpen) break;
+                 for (int i = 0; i < MAX_GAMEPADS; i++) {
+                     if (openControllers[i] == NULL) {
+                         openControllers[i] = SDL_GameControllerOpen(device_index);
+diff -ruN orig/src/gl/gl_renderer.c Butterscotch-main/src/gl/gl_renderer.c
+--- orig/src/gl/gl_renderer.c	2026-12-15 17:50:47.980121910 +0000
++++ Butterscotch-main/src/gl/gl_renderer.c	2026-12-15 17:52:30.877125590 +0000
+@@ -26,6 +26,9 @@
+ #include "gl_wrappers.h"
+ #include "default_font/default_font.h"
+ #include "vm_builtins.h"
++#ifdef PLATFORM_PS4
++#include "shader_bin.h"
++#endif
+ 
+ // ===[ Constants ]===
+ #define MAX_QUADS 4096
+@@ -265,6 +268,19 @@
+     const char* actualSource = source;
+     #endif
+     GLuint shader = glCreateShader(type);
++    #ifdef PLATFORM_PS4
++    // No PS4 comum o Piglet não compila GLSL: usa o binário pré-compilado deste shader, se existir.
++    if (PS4ShaderBin_load(shader, type, actualSource)) {
++        *ok = true;
++        return shader;
++    }
++    if (!PS4ShaderBin_compilerAvailable()) {
++        PS4ShaderBin_reportMissing(type, actualSource);
++        glDeleteShader(shader);
++        *ok = false;
++        return 0;
++    }
++    #endif
+     glShaderSource(shader, 1, &actualSource, nullptr);
+     glCompileShader(shader);
+ 
+@@ -278,6 +294,10 @@
+         return 0;
+     }
+     *ok = true;
++    #ifdef PLATFORM_PS4
++    // Compilou com o compilador de shaders: salva o binário para não precisar dele da próxima vez.
++    PS4ShaderBin_capture(shader, type, actualSource);
++    #endif
+     #ifdef PLATFORM_VITA
+     free((char*)actualSource);
+     #endif
+diff -ruN orig/src/loop.c Butterscotch-main/src/loop.c
+--- orig/src/loop.c	2026-12-15 17:50:47.987121910 +0000
++++ Butterscotch-main/src/loop.c	2026-12-15 17:50:48.574121931 +0000
+@@ -463,7 +463,7 @@
+     }
+ }
+ 
+-#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__)
++#if !defined(_WIN32) && !defined(PLATFORM_VITA) && !defined(__SWITCH__) && !defined(__wasi__) && !defined(PLATFORM_PS4)
+ #define USE_CRASH_SIGNAL_HANDLER
+ typedef struct { int key; struct sigaction value; } PreviousSignalActionEntry;
+ static PreviousSignalActionEntry* previousSignalActions = nullptr;
+diff -ruN orig/src/platformdefs.h Butterscotch-main/src/platformdefs.h
+--- orig/src/platformdefs.h	2026-12-15 17:50:47.992121911 +0000
++++ Butterscotch-main/src/platformdefs.h	2026-12-15 17:50:48.575121931 +0000
+@@ -159,6 +159,10 @@
+     uint8_t major, minor;
+     bool gles;
+ } GLCommon_versions[] = {
++#if defined(PLATFORM_PS4)
++    /* PS4 (Piglet): só OpenGL ES 2.0. Pedir ES 3.x faz o eglCreateContext falhar ou devolver contexto inválido. */
++    { 2, 0, true  },
++#else
+     /* Desktop GL */
+ #ifndef DISABLE_DESKTOP_GL
+     { 4, 6, false },
+@@ -182,6 +186,7 @@
+     { 3, 0, true  },
+     { 2, 0, true  },
+ #endif
++#endif /* PLATFORM_PS4 */
+ };
+ 
+ #endif /* _BS_PLATFORMDEFS_H_ */
+diff -ruN orig/src/ps4/log.c Butterscotch-main/src/ps4/log.c
+--- orig/src/ps4/log.c	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/src/ps4/log.c	2026-12-15 17:50:48.575121931 +0000
+@@ -0,0 +1,53 @@
++// Butterscotch - PS4 logger
++// Escreve no stdout/stderr (visível via klog/debugger) e também em
++// /data/butterscotch/log.txt, já que no console não há terminal.
++
++#include <stdio.h>
++#include <stdarg.h>
++
++#include "log.h"
++
++#define PS4_LOG_PATH "/data/butterscotch/log.txt"
++
++static FILE* logFile = NULL;
++static int triedOpen = 0;
++
++static FILE* getLogFile(void) {
++    if (!triedOpen) {
++        triedOpen = 1;
++        logFile = fopen(PS4_LOG_PATH, "w");
++    }
++    return logFile;
++}
++
++void platformLog(const logType type, const char *format, va_list va) {
++    const char* prefix = "";
++    FILE* out = stderr;
++    switch (type) {
++        case LOG_TYPE_NORMAL:
++            out = stdout;
++            break;
++        case LOG_TYPE_WARNING:
++            prefix = "Warning: ";
++            break;
++        case LOG_TYPE_ERROR:
++            prefix = "Error: ";
++            break;
++        case LOG_TYPE_DEBUG:
++            prefix = "Debug: ";
++            break;
++    }
++
++    va_list copy;
++    va_copy(copy, va);
++    fputs(prefix, out);
++    vfprintf(out, format, va);
++
++    FILE* f = getLogFile();
++    if (f) {
++        fputs(prefix, f);
++        vfprintf(f, format, copy);
++        fflush(f);
++    }
++    va_end(copy);
++}
+diff -ruN orig/src/ps4/main.c Butterscotch-main/src/ps4/main.c
+--- orig/src/ps4/main.c	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/src/ps4/main.c	2026-12-15 17:52:30.878125590 +0000
+@@ -0,0 +1,126 @@
++// Butterscotch - PS4 (OpenOrbis) entry point
++// Segue o mesmo padrão de src/switch/main.c e src/vita/main.c:
++// monta CommandLineArgs à mão e chama loop() direto, sem args.c/menu.c.
++
++#include <loop.h>
++#include "shader_bin.h"
++#include <stdio.h>
++#include <stdbool.h>
++#include <stddef.h>
++#include <stdint.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
++/* For SDL_main */
++#if defined(USE_SDL1)
++#include <SDL/SDL_main.h>
++#elif defined(USE_SDL2)
++#include <SDL2/SDL_main.h>
++#elif defined(USE_SDL3)
++#include <SDL3/SDL_main.h>
++#endif
++
++// ===[ Heap ]===
++// A libc do PS4 começa com um heap pequeno; o data.win do DELTARUNE é carregado
++// inteiro na memória, então pedimos um heap grande e expansível.
++size_t sceLibcHeapSize = 0xFFFFFFFFFFFFFFFFULL;
++unsigned int sceLibcHeapExtendedAlloc = 1;
++
++// ===[ Funções do sistema (stubs do OpenOrbis) ]===
++// Declaradas aqui para não depender da versão dos headers <orbis/*.h>.
++int sceKernelLoadStartModule(const char* path, size_t argc, const void* argv, uint32_t flags, void* opt, int* res);
++int sceSystemServiceHideSplashScreen(void);
++
++#define PS4_BASE_DIR      "/data/butterscotch"
++#define PS4_DATA_WIN_USER PS4_BASE_DIR "/data.win"
++#define PS4_DATA_WIN_APP0 "/app0/data.win"
++
++static bool fileExists(const char* path) {
++    struct stat st;
++    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
++}
++
++int main(int argc, char* argv[]) {
++    (void)argc;
++    setbuf(stdout, NULL);
++    setbuf(stderr, NULL);
++
++    // /data é gravável no PS4 desbloqueado; /app0 (dentro do .pkg) é somente leitura.
++    mkdir("/data", 0777);
++    mkdir(PS4_BASE_DIR, 0777);
++
++    // O Piglet (OpenGL ES 2 do PS4) não compila GLSL no console comum: o compilador de shaders
++    // (libSceShaccVSH.sprx) só existe em devkits. Por isso os shaders vão pré-compilados
++    // (arquivos .psb em /app0/shaderbin ou /data/butterscotch/shaderbin, veja shader_bin.c).
++    // O compilador é OPCIONAL: se estiver presente, serve para compilar shaders que ainda não
++    // têm .psb e para gerar esses arquivos. Procuramos nestes lugares, em ordem:
++    const char* shaccPaths[] = {
++        "/app0/sce_module/libSceShaccVSH.sprx",   // embutido no pkg (tools/ps4/sce_module/)
++        PS4_BASE_DIR "/libSceShaccVSH.sprx",      // copiado por FTP
++        "/system/common/lib/libSceShaccVSH.sprx", // presente em alguns firmwares/devkits
++    };
++    bool shaccLoaded = false;
++    for (size_t i = 0; i < sizeof(shaccPaths) / sizeof(shaccPaths[0]) && !shaccLoaded; i++) {
++        if (!fileExists(shaccPaths[i])) continue;
++        int startRes = 0;
++        int mod = sceKernelLoadStartModule(shaccPaths[i], 0, NULL, 0, NULL, &startRes);
++        if (mod >= 0) {
++            shaccLoaded = true;
++            fprintf(stderr, "PS4: compilador de shaders carregado de %s\n", shaccPaths[i]);
++        } else {
++            fprintf(stderr, "PS4: falha ao carregar %s (0x%08X)\n", shaccPaths[i], (unsigned)mod);
++        }
++    }
++    PS4ShaderBin_setCompilerAvailable(shaccLoaded);
++    if (!shaccLoaded) {
++        fprintf(stderr, "PS4: sem compilador de shaders; usando só os shaders pré-compilados (.psb)\n");
++    }
++    // Apaga o aviso de uma execução anterior; ele é recriado se faltar algum .psb.
++    remove(PS4_SHADERBIN_MISSING);
++
++    // Tira a tela de "carregando" do sistema assim que o app começa
++    sceSystemServiceHideSplashScreen();
++
++    // Prioridade: data.win em /data/butterscotch (copiado por FTP) > data.win embutido no pkg.
++    const char* dataWinPath = PS4_DATA_WIN_USER;
++    if (!fileExists(PS4_DATA_WIN_USER)) {
++        if (fileExists(PS4_DATA_WIN_APP0)) {
++            dataWinPath = PS4_DATA_WIN_APP0;
++        } else {
++            fprintf(stderr, "PS4: data.win não encontrado. Copie para " PS4_DATA_WIN_USER " ou embuta no pkg.\n");
++            FILE* f = fopen(PS4_BASE_DIR "/log.txt", "w");
++            if (f) {
++                fputs("Error: data.win não encontrado. Copie para " PS4_DATA_WIN_USER " ou embuta no pkg.\n", f);
++                fclose(f);
++            }
++            return 1;
++        }
++    }
++
++    CommandLineArgs args = {0};
++
++    args.exitAtFrame = -1;
++#ifdef ENABLE_VM_TRACING
++    args.traceBytecodeAfterFrame = 0;
++#endif
++    args.speedMultiplier = 1.0;
++    args.fastForwardSpeed = 0.0;
++    // O data.win vem da versão de PC, então o jogo deve "achar" que está no Windows.
++    args.osType = OS_WINDOWS;
++    args.profilerFramesBetween = 0;
++    args.loadType = DATAWINLOADTYPE_LOAD_IN_MEMORY_AHEAD_OF_TIME;
++    args.lazyRooms = true;
++    args.lazyTextures = true;
++    args.lazyAudio = true;
++#if defined(ENABLE_MODERN_GL)
++    args.renderer = MODERN_GL;
++#else
++    args.renderer = SOFTWARE;
++#endif
++    args.dataWinPath = dataWinPath;
++    args.saveFolder = PS4_BASE_DIR;
++
++    int ret = loop(args, argv && argv[0] ? argv[0] : "/app0/eboot.bin");
++    freeCommandLineArgs(&args);
++    return ret;
++}
+diff -ruN orig/src/ps4/shader_bin.c Butterscotch-main/src/ps4/shader_bin.c
+--- orig/src/ps4/shader_bin.c	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/src/ps4/shader_bin.c	2026-12-15 17:53:38.178127997 +0000
+@@ -0,0 +1,212 @@
++// Butterscotch - PS4: shaders pré-compilados para o Piglet (veja shader_bin.h)
++
++#include "shader_bin.h"
++
++#include <glad/glad.h>
++#include <SDL2/SDL.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/stat.h>
++#include <sys/types.h>
++
++#include "log.h"
++
++// ===[ Formato do arquivo .psb ]===
++// 16 bytes de cabeçalho (little-endian) + o binário exatamente como o Piglet devolveu.
++#define PSB_MAGIC   0x53505342u // "BSPS"
++#define PSB_VERSION 1u
++
++typedef struct {
++    uint32_t magic;
++    uint32_t version;
++    uint32_t format; // formato informado pelo Piglet na captura (passado de volta ao glShaderBinary)
++    uint32_t length; // tamanho do binário
++} PsbHeader;
++
++#define PSB_MAX_SIZE (8u * 1024u * 1024u)
++
++// Exportada pelo Piglet, mas fora dos headers: devolve o binário de um shader já compilado.
++typedef void (*GetShaderBinaryFn)(GLuint shader, GLsizei bufSize, GLsizei* length, GLenum* format, void* binary);
++typedef void (*ShaderBinaryFn)(GLsizei count, const GLuint* shaders, GLenum format, const void* binary, GLsizei length);
++
++#ifndef PS4_SHADERBIN_HOST_TEST
++// Do próprio Piglet (libScePigletv2VSH), usado se o SDL não resolver o símbolo.
++extern void (*eglGetProcAddress(const char* name))(void);
++#endif
++
++static bool gCompilerAvailable = false;
++
++void PS4ShaderBin_setCompilerAvailable(bool available) { gCompilerAvailable = available; }
++bool PS4ShaderBin_compilerAvailable(void) { return gCompilerAvailable; }
++
++static void* resolveGL(const char* name) {
++    void* fn = SDL_GL_GetProcAddress(name);
++#ifndef PS4_SHADERBIN_HOST_TEST
++    if (fn == NULL) fn = (void*) eglGetProcAddress(name);
++#endif
++    return fn;
++}
++
++uint64_t PS4ShaderBin_hash(unsigned int glShaderType, const char* source) {
++    uint64_t h = 0xcbf29ce484222325ULL;
++    const uint64_t prime = 0x100000001b3ULL;
++    h = (h ^ (uint64_t)(glShaderType == GL_VERTEX_SHADER ? 'v' : 'f')) * prime;
++    for (const unsigned char* p = (const unsigned char*) source; *p != 0; p++) {
++        h = (h ^ (uint64_t)*p) * prime;
++    }
++    return h;
++}
++
++static void buildPath(char* out, size_t outSize, const char* dir, uint64_t hash) {
++    snprintf(out, outSize, "%s/%016llx.psb", dir, (unsigned long long) hash);
++}
++
++// Lê um .psb inteiro. Retorna o binário (free() por conta de quem chama) ou NULL.
++static void* readPsb(const char* path, uint32_t* outFormat, uint32_t* outLength) {
++    FILE* f = fopen(path, "rb");
++    if (f == NULL) return NULL;
++
++    PsbHeader header;
++    void* blob = NULL;
++    if (fread(&header, sizeof(header), 1, f) == 1 && header.magic == PSB_MAGIC && header.version == PSB_VERSION && header.length > 0 && header.length <= PSB_MAX_SIZE) {
++        blob = malloc(header.length);
++        if (blob != NULL && fread(blob, 1, header.length, f) != header.length) {
++            free(blob);
++            blob = NULL;
++        }
++    }
++    fclose(f);
++
++    if (blob == NULL) {
++        logWarn("PS4: shader pré-compilado inválido ou corrompido: %s\n", path);
++        return NULL;
++    }
++    *outFormat = header.format;
++    *outLength = header.length;
++    return blob;
++}
++
++static void drainGLErrors(void) {
++    for (int i = 0; i < 32 && glGetError() != GL_NO_ERROR; i++) {}
++}
++
++bool PS4ShaderBin_load(unsigned int shader, unsigned int glShaderType, const char* source) {
++    static ShaderBinaryFn shaderBinary = NULL;
++    if (shaderBinary == NULL) shaderBinary = (ShaderBinaryFn) glShaderBinary; // carregado pelo glad
++    if (shaderBinary == NULL) shaderBinary = (ShaderBinaryFn) resolveGL("glShaderBinary");
++    if (shaderBinary == NULL) {
++        logError("PS4: glShaderBinary não disponível; não dá para usar shaders pré-compilados\n");
++        return false;
++    }
++
++    uint64_t hash = PS4ShaderBin_hash(glShaderType, source);
++    // A pasta do usuário vem primeiro: permite atualizar um shader por FTP sem refazer o pkg.
++    const char* dirs[] = { PS4_SHADERBIN_USER_DIR, PS4_SHADERBIN_APP_DIR };
++
++    for (size_t i = 0; i < sizeof(dirs) / sizeof(dirs[0]); i++) {
++        char path[256];
++        buildPath(path, sizeof(path), dirs[i], hash);
++
++        uint32_t format = 0, length = 0;
++        void* blob = readPsb(path, &format, &length);
++        if (blob == NULL) continue;
++
++        // Primeiro o formato informado pelo Piglet na captura; se ele recusar, 0 (o que os exemplos do OpenOrbis usam).
++        const GLenum formats[] = { (GLenum) format, 0 };
++        size_t formatCount = (format == 0) ? 1 : 2;
++        bool accepted = false;
++        for (size_t j = 0; j < formatCount && !accepted; j++) {
++            drainGLErrors();
++            shaderBinary(1, &shader, formats[j], blob, (GLsizei) length);
++            GLenum err = glGetError();
++            if (err == GL_NO_ERROR) {
++                accepted = true;
++            } else {
++                logWarn("PS4: glShaderBinary recusou %s (formato 0x%X, erro 0x%X)\n", path, (unsigned) formats[j], (unsigned) err);
++            }
++        }
++        free(blob);
++
++        if (accepted) {
++            logInfo("PS4: shader pré-compilado carregado: %s\n", path);
++            return true;
++        }
++    }
++    return false;
++}
++
++bool PS4ShaderBin_capture(unsigned int shader, unsigned int glShaderType, const char* source) {
++    static GetShaderBinaryFn getShaderBinary = NULL;
++    static bool resolved = false;
++    if (!resolved) {
++        resolved = true;
++        getShaderBinary = (GetShaderBinaryFn) resolveGL("glPigletGetShaderBinarySCE");
++        if (getShaderBinary == NULL) {
++            logWarn("PS4: glPigletGetShaderBinarySCE não existe neste firmware; não dá para salvar os shaders compilados\n");
++        }
++    }
++    if (getShaderBinary == NULL) return false;
++
++    char path[256];
++    buildPath(path, sizeof(path), PS4_SHADERBIN_USER_DIR, PS4ShaderBin_hash(glShaderType, source));
++
++    // Só chegamos aqui quando não havia um .psb válido para este shader, então sempre (re)grava.
++    // Não há como perguntar o tamanho antes: tenta com buffers cada vez maiores.
++    void* blob = NULL;
++    GLsizei length = 0;
++    GLenum format = 0;
++    for (GLsizei capacity = 256 * 1024; capacity <= (GLsizei) PSB_MAX_SIZE; capacity *= 4) {
++        blob = malloc((size_t) capacity);
++        if (blob == NULL) return false;
++        length = 0;
++        format = 0;
++        drainGLErrors();
++        getShaderBinary(shader, capacity, &length, &format, blob);
++        if (glGetError() == GL_NO_ERROR && length > 0 && length < capacity) break;
++        free(blob);
++        blob = NULL;
++        if (length <= 0) break; // falhou de verdade; um buffer maior não resolve
++    }
++    if (blob == NULL) {
++        logWarn("PS4: não foi possível obter o binário do shader %s\n", path);
++        return false;
++    }
++
++    mkdir(PS4_SHADERBIN_USER_DIR, 0777);
++
++    // Grava num arquivo temporário e renomeia, para nunca deixar um .psb pela metade.
++    char tmpPath[272];
++    snprintf(tmpPath, sizeof(tmpPath), "%s.tmp", path);
++    FILE* f = fopen(tmpPath, "wb");
++    bool ok = false;
++    if (f != NULL) {
++        PsbHeader header = { PSB_MAGIC, PSB_VERSION, (uint32_t) format, (uint32_t) length };
++        ok = fwrite(&header, sizeof(header), 1, f) == 1 && fwrite(blob, 1, (size_t) length, f) == (size_t) length;
++        ok = (fclose(f) == 0) && ok;
++        if (ok) ok = rename(tmpPath, path) == 0;
++        if (!ok) remove(tmpPath);
++    }
++    free(blob);
++
++    if (ok) {
++        logInfo("PS4: shader salvo em %s (%d bytes, formato 0x%X)\n", path, (int) length, (unsigned) format);
++    } else {
++        logWarn("PS4: falha ao gravar %s\n", path);
++    }
++    return ok;
++}
++
++void PS4ShaderBin_reportMissing(unsigned int glShaderType, const char* source) {
++    uint64_t hash = PS4ShaderBin_hash(glShaderType, source);
++    const char* stage = (glShaderType == GL_VERTEX_SHADER) ? "vertex" : "fragment";
++    logError("PS4: falta o shader pré-compilado %016llx.psb (%s) e o compilador de shaders não está presente\n", (unsigned long long) hash, stage);
++
++    FILE* f = fopen(PS4_SHADERBIN_MISSING, "a");
++    if (f == NULL) return;
++    fprintf(f, "Falta o shader pré-compilado %016llx.psb (%s).\n"
++               "Coloque o arquivo em " PS4_SHADERBIN_USER_DIR "/ ou em tools/ps4/shaderbin/ antes de gerar o pkg.\n"
++               "Para gerar: rode o jogo uma vez com o libSceShaccVSH.sprx presente; os .psb aparecem em " PS4_SHADERBIN_USER_DIR "/.\n\n",
++            (unsigned long long) hash, stage);
++    fclose(f);
++}
+diff -ruN orig/src/ps4/shader_bin.h Butterscotch-main/src/ps4/shader_bin.h
+--- orig/src/ps4/shader_bin.h	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/src/ps4/shader_bin.h	2026-12-15 17:53:38.178127997 +0000
+@@ -0,0 +1,42 @@
++// Butterscotch - PS4: shaders pré-compilados para o Piglet
++//
++// O Piglet do console comum não tem compilador de GLSL (libSceShaccVSH.sprx só existe em devkits),
++// mas aceita shaders já compilados via glShaderBinary. Este módulo:
++//   - carrega o binário de cada shader a partir de /data/butterscotch/shaderbin ou /app0/shaderbin;
++//   - quando o compilador ESTÁ presente, salva o binário de cada shader compilado em
++//     /data/butterscotch/shaderbin, para que as próximas execuções (e o pkg) não precisem mais dele.
++//
++// O nome de cada arquivo é o hash do código-fonte final do shader (+ o tipo), então o mesmo
++// binário serve para qualquer data.win que use exatamente o mesmo shader.
++#pragma once
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#ifndef PS4_SHADERBIN_USER_DIR
++#define PS4_SHADERBIN_USER_DIR "/data/butterscotch/shaderbin" // gravável (captura e FTP)
++#endif
++#ifndef PS4_SHADERBIN_APP_DIR
++#define PS4_SHADERBIN_APP_DIR  "/app0/shaderbin"              // embutido no pkg (tools/ps4/shaderbin/)
++#endif
++#ifndef PS4_SHADERBIN_MISSING
++#define PS4_SHADERBIN_MISSING  "/data/butterscotch/shader-error.txt"
++#endif
++
++// Chamado pelo main.c: informa se o libSceShaccVSH.sprx foi carregado (compilação em tempo de execução disponível).
++void PS4ShaderBin_setCompilerAvailable(bool available);
++bool PS4ShaderBin_compilerAvailable(void);
++
++// Hash (FNV-1a 64 bits) do tipo + código-fonte. É o nome do arquivo .psb.
++uint64_t PS4ShaderBin_hash(unsigned int glShaderType, const char* source);
++
++// Tenta entregar ao Piglet o binário pré-compilado deste shader.
++// Retorna true se o binário foi encontrado e aceito pelo glShaderBinary.
++bool PS4ShaderBin_load(unsigned int shader, unsigned int glShaderType, const char* source);
++
++// Depois de um glCompileShader bem-sucedido: salva o binário em PS4_SHADERBIN_USER_DIR.
++// Retorna true se o arquivo foi gravado.
++bool PS4ShaderBin_capture(unsigned int shader, unsigned int glShaderType, const char* source);
++
++// Registra no log e em PS4_SHADERBIN_MISSING que falta o binário deste shader.
++void PS4ShaderBin_reportMissing(unsigned int glShaderType, const char* source);
+diff -ruN orig/src/ps4/stb_impl.c Butterscotch-main/src/ps4/stb_impl.c
+--- orig/src/ps4/stb_impl.c	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/src/ps4/stb_impl.c	2026-12-15 17:50:48.591121932 +0000
+@@ -0,0 +1,9 @@
++#define STB_IMAGE_IMPLEMENTATION
++#define STBI_NO_STDIO
++#define STBI_ONLY_PNG
++#define STBI_ONLY_JPEG
++#define STBI_ONLY_GIF
++#include "stb_image.h"
++
++#define STB_IMAGE_WRITE_IMPLEMENTATION
++#include "stb_image_write.h"
+diff -ruN orig/tools/ps4/LEIA-ME-PS4.md Butterscotch-main/tools/ps4/LEIA-ME-PS4.md
+--- orig/tools/ps4/LEIA-ME-PS4.md	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/tools/ps4/LEIA-ME-PS4.md	2026-12-15 17:52:30.878125590 +0000
+@@ -0,0 +1,80 @@
++# Butterscotch → PS4 (OpenOrbis)
++
++Port no mesmo padrão do Switch e do Vita: `src/ps4/main.c` monta os argumentos e chama `loop()` direto.
++
++## Shaders: pré-compilados, sem depender do compilador no console
++
++O PS4 desenha com o **Piglet** (OpenGL ES 2.0 do sistema). O Piglet do console comum **não compila GLSL**:
++o compilador (`libSceShaccVSH.sprx`) só existe em devkits e não pode ser redistribuído.
++Por isso o port carrega os shaders **já compilados** (`glShaderBinary`), um arquivo `.psb` por shader:
++
++1. `/data/butterscotch/shaderbin/*.psb` (copiados por FTP ou gerados no próprio console)
++2. `/app0/shaderbin/*.psb` (coloque em `tools/ps4/shaderbin/` antes de gerar o pkg)
++
++Com os `.psb` no lugar, o `libSceShaccVSH.sprx` **não é carregado nem necessário**.
++
++### Como gerar os `.psb` (uma vez só)
++
++Não existe compilador aberto que gere o formato do Piglet, então os binários precisam sair do próprio
++Piglet, **uma única vez**, em um console que tenha o `libSceShaccVSH.sprx`:
++
++1. Nesse console, deixe o `libSceShaccVSH.sprx` em `/data/butterscotch/` (ou em `tools/ps4/sce_module/` no pkg).
++2. Abra o jogo com o `data.win` que você vai usar. Todos os shaders (os do Butterscotch e os do jogo)
++   são compilados na abertura e salvos em `/data/butterscotch/shaderbin/`. O `log.txt` lista cada um.
++3. Copie essa pasta por FTP para `tools/ps4/shaderbin/` e gere o pkg de novo, agora **sem** o `.sprx`.
++
++O pkg resultante roda em qualquer PS4 comum. Detalhes:
++
++- O nome do `.psb` é o hash do código do shader, então os mesmos arquivos servem para qualquer cópia
++  do mesmo `data.win`. Outro jogo, capítulo ou versão pode trazer shaders novos: repita os passos com ele
++  e junte os arquivos na mesma pasta.
++- Se mudar os shaders do próprio Butterscotch (`src/gl/gl_renderer.c`), gere os `.psb` de novo.
++- Se faltar algum `.psb` e não houver compilador, o motivo e o nome do arquivo que falta ficam em
++  `/data/butterscotch/shader-error.txt` (e a tela fica preta ou o efeito não aparece).
++- A captura usa uma função do Piglet fora dos headers (`glPigletGetShaderBinarySCE`). Se o firmware
++  não tiver essa função, o log avisa e nada é salvo.
++
++## O que o port muda
++
++| Arquivo | Mudança |
++| --- | --- |
++| `src/ps4/main.c` | Novo. Procura o `data.win` (`/data/butterscotch` e depois `/app0`), carrega o compilador de shaders se existir (opcional), aumenta o heap, esconde a splash e chama `loop()`. Saves em `/data/butterscotch`. |
++| `src/ps4/shader_bin.c` | Novo. Carrega os shaders pré-compilados (`.psb`) e, quando o compilador está presente, salva os binários em `/data/butterscotch/shaderbin/`. |
++| `src/gl/gl_renderer.c` | No PS4 usa o `.psb` de cada shader antes de tentar compilar. |
++| `src/ps4/log.c` | Novo. Log também em `/data/butterscotch/log.txt`. |
++| `src/ps4/stb_impl.c` | Novo. Igual ao de `embedded`. |
++| `cmake/ps4.cmake` | Novo. Toolchain do OpenOrbis (clang + lld + `crt1.o` + `link.x`). Usado por padrão. |
++| `CMakeLists.txt` | `PLATFORM=ps4`: SDL2, GL moderno via glad (GLES2), áudio OpenAL via mojoal, sem ffmpeg, sem GL legado, sem `-lm`/`-ldl`/`-lpthread`, libs `Sce*`. |
++| `src/platformdefs.h` | No PS4 só pede contexto OpenGL ES 2.0. |
++| `src/backends/sdl2.c` | No PS4: tela cheia 1920×1080, vsync, `gamecontrollerdb.txt` opcional, abre controles já conectados e não abre o mesmo controle duas vezes. |
++| `src/loop.c` | No PS4 desliga o crash handler por sinais. |
++| `tools/ps4/build_ps4.sh` | Novo. Gera `eboot.bin` (com as permissões do Piglet), `param.sfo` e o `.pkg`, embutindo os `.psb` de `tools/ps4/shaderbin/`. |
++
++## Passo a passo
++
++1. Instale o **OpenOrbis PS4 Toolchain**, o **LLVM/clang + ld.lld**, o **.NET** (para o `PkgTool.Core`) e o **SDL2 portado para PS4**.
++2. Defina as variáveis:
++   ```bash
++   export OO_PS4_TOOLCHAIN=/caminho/OpenOrbis/PS4Toolchain
++   export PS4_SDL2_ROOT=/caminho/do/sdl2-ps4   # opcional; padrão: dentro do OpenOrbis
++   ```
++3. Na raiz do Butterscotch, aplique o patch:
++   ```bash
++   patch -p1 < butterscotch-ps4-completo.patch
++   chmod +x tools/ps4/build_ps4.sh
++   ```
++4. Opcional: ícone 512×512 em `tools/ps4/icon0.png` (sem ele, o script gera um provisório) e os shaders pré-compilados em `tools/ps4/shaderbin/` (veja acima).
++5. Gere o pacote:
++   ```bash
++   ./tools/ps4/build_ps4.sh                      # sem data.win dentro
++   ./tools/ps4/build_ps4.sh /caminho/data.win    # com data.win embutido
++   ```
++6. No PS4 desbloqueado (GoldHEN): instale `build-ps4/IV0000-BTSC00001_00-BUTTERSCOTCH0000.pkg`.
++   Se não embutiu o `data.win`, mande por FTP para `/data/butterscotch/data.win`. Problemas: leia `/data/butterscotch/log.txt`.
++
++## Se algo der errado
++
++- **Link reclama de `-lSce...`**: ajuste com `-DPS4_SYSTEM_LIBS="..."`. Cada port do SDL2 pede uma lista um pouco diferente.
++- **Controle não responde**: o log mostra o GUID do controle. Adicione uma linha de mapeamento em `/data/butterscotch/gamecontrollerdb.txt`.
++- **DELTARUNE com vários capítulos**: cada capítulo tem o próprio `data.win`; este port abre um por vez.
++- **Tradução da TEIARRUMA**: aplique a tradução no `data.win` do PC primeiro e use esse `data.win` no PS4.
+diff -ruN orig/tools/ps4/build_ps4.sh Butterscotch-main/tools/ps4/build_ps4.sh
+--- orig/tools/ps4/build_ps4.sh	1970-01-01 00:00:00.000000000 +0000
++++ Butterscotch-main/tools/ps4/build_ps4.sh	2026-12-15 17:53:10.217126997 +0000
+@@ -0,0 +1,154 @@
++#!/usr/bin/env bash
++# Compila o Butterscotch para PS4 e gera o .pkg (homebrew, OpenOrbis).
++# Uso:  ./tools/ps4/build_ps4.sh [caminho/opcional/data.win]
++#
++# Precisa de:
++#   OO_PS4_TOOLCHAIN   -> pasta do OpenOrbis PS4 Toolchain (obrigatório)
++#   clang + ld.lld     -> no PATH (o OpenOrbis usa o LLVM do sistema)
++#   SDL2 do PS4        -> em $OO_PS4_TOOLCHAIN/include/SDL2 e /lib, ou em $PS4_SDL2_ROOT
++#   PS4_TOOLCHAIN_FILE -> opcional; por padrão usa cmake/ps4.cmake deste repositório
++set -euo pipefail
++
++: "${OO_PS4_TOOLCHAIN:?Defina OO_PS4_TOOLCHAIN com a pasta do OpenOrbis}"
++
++TITLE="${PS4_TITLE:-Butterscotch}"
++TITLE_ID="${PS4_TITLE_ID:-BTSC00001}"          # 4 letras + 5 números
++CONTENT_ID="IV0000-${TITLE_ID}_00-BUTTERSCOTCH0000" # sufixo com exatamente 16 caracteres
++VERSION="1.00"
++
++ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
++BUILD="$ROOT/build-ps4"
++PKGDIR="$BUILD/pkg"
++TOOLCHAIN_FILE="${PS4_TOOLCHAIN_FILE:-$ROOT/cmake/ps4.cmake}"
++
++case "$(uname -s)" in
++  Darwin) OS_DIR="macos" ;;
++  MINGW*|MSYS*|CYGWIN*) OS_DIR="windows" ;;
++  *) OS_DIR="linux" ;;
++esac
++BIN="$OO_PS4_TOOLCHAIN/bin/$OS_DIR"
++EXE=""; [[ "$OS_DIR" == "windows" ]] && EXE=".exe"
++
++for tool in create-fself create-gp4 PkgTool.Core; do
++  [[ -x "$BIN/$tool$EXE" ]] || { echo "ERRO: $BIN/$tool$EXE não encontrado. Confira o OO_PS4_TOOLCHAIN."; exit 1; }
++done
++
++DATA_WIN=""
++if [[ $# -ge 1 ]]; then
++  [[ -f "$1" ]] || { echo "ERRO: data.win não encontrado em: $1"; exit 1; }
++  DATA_WIN="$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
++fi
++
++echo "==> [1/4] Configurando CMake"
++cmake -S "$ROOT" -B "$BUILD" \
++  -DPLATFORM=ps4 \
++  -DCMAKE_BUILD_TYPE=Release \
++  -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
++  -DENABLE_ASAN=OFF \
++  -DWERROR=OFF
++
++echo "==> [2/4] Compilando"
++JOBS="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
++cmake --build "$BUILD" -j"$JOBS"
++
++ELF="$BUILD/butterscotch"
++[[ -f "$ELF" ]] || { echo "ERRO: executável não gerado em $ELF"; exit 1; }
++
++# Permissões do exemplo "piglet" do OpenOrbis: sem elas o app não consegue usar a GPU pelo Piglet.
++AUTHINFO="000000000000000000000000001C004000FF000000000080000000000000000000000000000000000000008000400040000000000000008000000000000000080040FFFF000000F000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
++
++echo "==> [3/4] Gerando eboot.bin (fself)"
++rm -rf "$PKGDIR"; mkdir -p "$PKGDIR/sce_sys/about"
++( cd "$PKGDIR" && "$BIN/create-fself$EXE" -in="$ELF" -out="$BUILD/butterscotch.oelf" --eboot "eboot.bin" --paid 0x3800000000000035 --authinfo "$AUTHINFO" )
++[[ -f "$PKGDIR/eboot.bin" ]] || { echo "ERRO: create-fself não gerou o eboot.bin"; exit 1; }
++
++FILES="eboot.bin sce_sys/about/right.sprx sce_sys/param.sfo"
++
++# right.sprx: vem nos exemplos do OpenOrbis
++RIGHT_SPRX="$(find "$OO_PS4_TOOLCHAIN" -name right.sprx 2>/dev/null | head -n1 || true)"
++[[ -n "$RIGHT_SPRX" ]] || { echo "ERRO: right.sprx não encontrado dentro do OpenOrbis (fica em samples/*/sce_sys/about)"; exit 1; }
++cp "$RIGHT_SPRX" "$PKGDIR/sce_sys/about/right.sprx"
++
++# Ícone: usa tools/ps4/icon0.png se existir; senão gera um quadrado 512x512 de placeholder
++if [[ -f "$ROOT/tools/ps4/icon0.png" ]]; then
++  cp "$ROOT/tools/ps4/icon0.png" "$PKGDIR/sce_sys/icon0.png"
++elif command -v python3 >/dev/null 2>&1; then
++  echo "    tools/ps4/icon0.png não existe; gerando ícone provisório"
++  python3 - "$PKGDIR/sce_sys/icon0.png" <<'PY'
++import struct, sys, zlib
++w = h = 512
++row = b"\x00" + bytes((0xE8, 0x9B, 0x3C)) * w   # cor de caramelo
++raw = row * h
++def chunk(t, d):
++    return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xffffffff)
++png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) \
++    + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b"")
++open(sys.argv[1], "wb").write(png)
++PY
++else
++  echo "AVISO: sem icon0.png e sem python3; o pkg vai sem ícone"
++fi
++[[ -f "$PKGDIR/sce_sys/icon0.png" ]] && FILES="$FILES sce_sys/icon0.png"
++
++# Shaders pré-compilados (.psb): é o que permite rodar no PS4 comum, sem o compilador de shaders.
++# Coloque os arquivos em tools/ps4/shaderbin/; eles vão para /app0/shaderbin/ no pkg.
++SHADER_COUNT=0
++if compgen -G "$ROOT/tools/ps4/shaderbin/*.psb" >/dev/null; then
++  mkdir -p "$PKGDIR/shaderbin"
++  for s in "$ROOT"/tools/ps4/shaderbin/*.psb; do
++    cp "$s" "$PKGDIR/shaderbin/"
++    FILES="$FILES shaderbin/$(basename "$s")"
++    SHADER_COUNT=$((SHADER_COUNT + 1))
++  done
++  echo "    Embutindo $SHADER_COUNT shader(s) pré-compilado(s)"
++fi
++
++# Módulos extras (opcional). O libSceShaccVSH.sprx só é necessário para GERAR os .psb
++# ou para shaders que ainda não têm .psb. Arquivos em tools/ps4/sce_module/ vão para /app0/sce_module/.
++HAS_SHACC=0
++if compgen -G "$ROOT/tools/ps4/sce_module/*.*prx" >/dev/null; then
++  mkdir -p "$PKGDIR/sce_module"
++  for m in "$ROOT"/tools/ps4/sce_module/*.*prx; do
++    cp "$m" "$PKGDIR/sce_module/"
++    FILES="$FILES sce_module/$(basename "$m")"
++    echo "    Embutindo módulo: $(basename "$m")"
++    if [[ "$(basename "$m")" == "libSceShaccVSH.sprx" ]]; then HAS_SHACC=1; fi
++  done
++fi
++
++if [[ "$SHADER_COUNT" -eq 0 && "$HAS_SHACC" -eq 0 ]]; then
++  echo "AVISO: nenhum shader pré-compilado em tools/ps4/shaderbin/ e nenhum compilador em tools/ps4/sce_module/."
++  echo "       Copie os .psb por FTP para /data/butterscotch/shaderbin/ ou a tela vai ficar preta."
++  echo "       Como gerar os .psb: veja tools/ps4/LEIA-ME-PS4.md."
++fi
++
++cp "$ROOT/vendor/gamecontrollerdb.txt" "$PKGDIR/gamecontrollerdb.txt"
++FILES="$FILES gamecontrollerdb.txt"
++
++if [[ -n "$DATA_WIN" ]]; then
++  echo "    Embutindo data.win no pkg (/app0/data.win)"
++  cp "$DATA_WIN" "$PKGDIR/data.win"
++  FILES="$FILES data.win"
++fi
++
++echo "==> [4/4] param.sfo + .pkg"
++cd "$PKGDIR"
++SFO="sce_sys/param.sfo"
++PKGTOOL="$BIN/PkgTool.Core$EXE"
++"$PKGTOOL" sfo_new "$SFO"
++"$PKGTOOL" sfo_setentry "$SFO" APP_TYPE           --type Integer --maxsize 4   --value 1
++"$PKGTOOL" sfo_setentry "$SFO" APP_VER            --type Utf8    --maxsize 8   --value "$VERSION"
++"$PKGTOOL" sfo_setentry "$SFO" ATTRIBUTE          --type Integer --maxsize 4   --value 0
++"$PKGTOOL" sfo_setentry "$SFO" CATEGORY           --type Utf8    --maxsize 4   --value 'gd'
++"$PKGTOOL" sfo_setentry "$SFO" CONTENT_ID         --type Utf8    --maxsize 48  --value "$CONTENT_ID"
++"$PKGTOOL" sfo_setentry "$SFO" DOWNLOAD_DATA_SIZE --type Integer --maxsize 4   --value 0
++"$PKGTOOL" sfo_setentry "$SFO" SYSTEM_VER         --type Integer --maxsize 4   --value 1020
++"$PKGTOOL" sfo_setentry "$SFO" TITLE              --type Utf8    --maxsize 128 --value "$TITLE"
++"$PKGTOOL" sfo_setentry "$SFO" TITLE_ID           --type Utf8    --maxsize 12  --value "$TITLE_ID"
++"$PKGTOOL" sfo_setentry "$SFO" VERSION            --type Utf8    --maxsize 8   --value "$VERSION"
++
++"$BIN/create-gp4$EXE" -out pkg.gp4 --content-id="$CONTENT_ID" --files "$FILES"
++"$PKGTOOL" pkg_build pkg.gp4 "$BUILD"
++
++echo ""
++echo "Pronto! Pacote em: $BUILD/${CONTENT_ID}.pkg"
