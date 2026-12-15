@@ -1,0 +1,92 @@
+Nome: Versão (PS4, patch)
+
+em:
+  empurrar:
+  solicitação de pull:
+  workflow_dispatch:
+
+env:
+  OO_TOOLCHAIN_VERSION: v0.5.4
+  OO_TOOLCHAIN_ASSET: toolchain-llvm-18.tar.gz
+
+empregos:
+  build-ps4-patch:
+    Nome: Build (PS4, OpenOrbis)
+    Executa em: ubuntu-24.04
+    etapas:
+      - usa: actions/checkout@v4
+
+      # Aplica o patch enviado pela interface web do GitHub (arquivo na raiz do repositório).
+      - nome: Aplicar patch do PS4
+        executar: |
+          se [ -f src/ps4/main.c ]; então
+            echo "Patch já aplicado no código, pulando."
+          outro
+            # Procure o patch em qualquer pasta e com qualquer extensão extra (.txt etc.)
+            PATCH=$(find . -path ./.git -prune -o -type f -iname 'butterscotch-ps4*.patch*' -print | head -n1)
+            se [ -z "$PATCH" ]; então
+              echo "::error::Nenhum arquivo de patch encontrado. Envie butterscotch-ps4-completo.patch para o repositório."
+              echo "Arquivos na raiz:"; ls-la
+              sair 1
+            fi
+            echo "Usando patch: $PATCH"
+            git apply --verbose "$PATCH"
+          fi
+
+      - nome: Instalar ferramentas de compilação
+        executar: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld cmake ninja-build python3 ca-certificates curl
+          clang --versão
+          ld.lld --versão
+
+      # O PkgTool.Core do OpenOrbis é .NET Core 3.0 e só funciona com OpenSSL 1.1,
+      # que não vem mais no Ubuntu 22.04/24.04. Instale o pacote do Ubuntu 20.04.
+      - nome: Instalar libssl1.1 (para PkgTool.Core)
+        executar: |
+          curl -fsSL -o /tmp/libssl1.1.deb \
+            http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
+          sudo dpkg -i /tmp/libssl1.1.deb
+
+      - nome: Conjunto de ferramentas Cache OpenOrbis
+        id: oo-cache
+        usa: actions/cache@v4
+        com:
+          caminho: ${{ runner.temp }}/OpenOrbis
+          chave: openorbis-${{ env.OO_TOOLCHAIN_VERSION }}-${{ env.OO_TOOLCHAIN_ASSET }}
+
+      - nome: Baixar o conjunto de ferramentas OpenOrbis
+        se: steps.oo-cache.outputs.cache-hit != 'true'
+        executar: |
+          curl -fsSL -o /tmp/oo.tar.gz \
+            "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/${OO_TOOLCHAIN_VERSION}/${OO_TOOLCHAIN_ASSET}"
+          tar -xzf /tmp/oo.tar.gz -C "$RUNNER_TEMP"
+          rm /tmp/oo.tar.gz
+
+      - nome: Conjunto OO_PS4_TOOLCHAIN
+        executar: |
+          echo "OO_PS4_TOOLCHAIN=$RUNNER_TEMP/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+          chmod +x "$RUNNER_TEMP"/OpenOrbis/PS4Toolchain/bin/linux/*
+
+      - nome: Obter informações de commit
+        id: commit-info
+        executar: |
+          echo "hash=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - nome: Construir eboot.bin e .pkg
+        env:
+          PS4_CMAKE_ARGS: >-
+            -DBUTTERSCOTCH_COMMIT_HASH=${{ steps.commit-info.outputs.hash }}
+        executar: |
+          chmod +x tools/ps4/build_ps4.sh
+          ./tools/ps4/build_ps4.sh
+
+      - nome: Carregar artefato
+        usa: actions/upload-artifact@v4
+        com:
+          nome: butterscotch-ps4
+          caminho: |
+            build-ps4/*.pkg
+            build-ps4/pkg/eboot.bin
+            build-ps4/butterscotch
+          if-no-files-found: erro
