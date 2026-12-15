@@ -1,92 +1,84 @@
-Nome: Versão (PS4, patch)
+name: Build (PS4, patch)
 
-em:
-  empurrar:
-  solicitação de pull:
+on:
+  push:
+  pull_request:
   workflow_dispatch:
 
 env:
   OO_TOOLCHAIN_VERSION: v0.5.4
   OO_TOOLCHAIN_ASSET: toolchain-llvm-18.tar.gz
 
-empregos:
+jobs:
   build-ps4-patch:
-    Nome: Build (PS4, OpenOrbis)
-    Executa em: ubuntu-24.04
-    etapas:
-      - usa: actions/checkout@v4
+    name: Build (PS4, OpenOrbis)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
 
       # Aplica o patch enviado pela interface web do GitHub (arquivo na raiz do repositório).
-      - nome: Aplicar patch do PS4
-        executar: |
-          se [ -f src/ps4/main.c ]; então
+      - name: Apply PS4 patch
+        run: |
+          if [ -f src/ps4/main.c ]; then
             echo "Patch já aplicado no código, pulando."
-          outro
-            # Procure o patch em qualquer pasta e com qualquer extensão extra (.txt etc.)
-            PATCH=$(find . -path ./.git -prune -o -type f -iname 'butterscotch-ps4*.patch*' -print | head -n1)
-            se [ -z "$PATCH" ]; então
-              echo "::error::Nenhum arquivo de patch encontrado. Envie butterscotch-ps4-completo.patch para o repositório."
-              echo "Arquivos na raiz:"; ls-la
-              sair 1
-            fi
-            echo "Usando patch: $PATCH"
-            git apply --verbose "$PATCH"
+          else
+            git apply --verbose butterscotch-ps4-completo.patch
           fi
 
-      - nome: Instalar ferramentas de compilação
-        executar: |
+      - name: Install build tools
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends clang lld cmake ninja-build python3 ca-certificates curl
-          clang --versão
-          ld.lld --versão
+          clang --version
+          ld.lld --version
 
       # O PkgTool.Core do OpenOrbis é .NET Core 3.0 e só funciona com OpenSSL 1.1,
-      # que não vem mais no Ubuntu 22.04/24.04. Instale o pacote do Ubuntu 20.04.
-      - nome: Instalar libssl1.1 (para PkgTool.Core)
-        executar: |
+      # que não vem mais no Ubuntu 22.04/24.04. Instala o pacote do Ubuntu 20.04.
+      - name: Install libssl1.1 (for PkgTool.Core)
+        run: |
           curl -fsSL -o /tmp/libssl1.1.deb \
             http://archive.ubuntu.com/ubuntu/pool/main/o/openssl/libssl1.1_1.1.1f-1ubuntu2_amd64.deb
           sudo dpkg -i /tmp/libssl1.1.deb
 
-      - nome: Conjunto de ferramentas Cache OpenOrbis
+      - name: Cache OpenOrbis toolchain
         id: oo-cache
-        usa: actions/cache@v4
-        com:
-          caminho: ${{ runner.temp }}/OpenOrbis
-          chave: openorbis-${{ env.OO_TOOLCHAIN_VERSION }}-${{ env.OO_TOOLCHAIN_ASSET }}
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/OpenOrbis
+          key: openorbis-${{ env.OO_TOOLCHAIN_VERSION }}-${{ env.OO_TOOLCHAIN_ASSET }}
 
-      - nome: Baixar o conjunto de ferramentas OpenOrbis
-        se: steps.oo-cache.outputs.cache-hit != 'true'
-        executar: |
+      - name: Download OpenOrbis toolchain
+        if: steps.oo-cache.outputs.cache-hit != 'true'
+        run: |
           curl -fsSL -o /tmp/oo.tar.gz \
             "https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/${OO_TOOLCHAIN_VERSION}/${OO_TOOLCHAIN_ASSET}"
           tar -xzf /tmp/oo.tar.gz -C "$RUNNER_TEMP"
           rm /tmp/oo.tar.gz
 
-      - nome: Conjunto OO_PS4_TOOLCHAIN
-        executar: |
+      - name: Set OO_PS4_TOOLCHAIN
+        run: |
           echo "OO_PS4_TOOLCHAIN=$RUNNER_TEMP/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
           chmod +x "$RUNNER_TEMP"/OpenOrbis/PS4Toolchain/bin/linux/*
 
-      - nome: Obter informações de commit
+      - name: Get commit info
         id: commit-info
-        executar: |
+        run: |
           echo "hash=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
 
-      - nome: Construir eboot.bin e .pkg
+      - name: Build eboot.bin and .pkg
         env:
           PS4_CMAKE_ARGS: >-
             -DBUTTERSCOTCH_COMMIT_HASH=${{ steps.commit-info.outputs.hash }}
-        executar: |
+        run: |
           chmod +x tools/ps4/build_ps4.sh
           ./tools/ps4/build_ps4.sh
 
-      - nome: Carregar artefato
-        usa: actions/upload-artifact@v4
-        com:
-          nome: butterscotch-ps4
-          caminho: |
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: butterscotch-ps4
+          path: |
             build-ps4/*.pkg
             build-ps4/pkg/eboot.bin
             build-ps4/butterscotch
-          if-no-files-found: erro
+          if-no-files-found: error
